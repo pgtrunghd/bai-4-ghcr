@@ -1,0 +1,59 @@
+name: Verify payment-service from GHCR
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/ci.yml']
+  workflow_dispatch:
+
+permissions:
+  packages: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 3
+    env:
+      IMAGE_NAME: payment-service
+      IMAGE_TAG: '1.0.0'
+      CONTAINER_NAME: payment-service-verify
+    steps:
+      - name: Log in to GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+      - name: Pull image
+        run: |
+          repository="${GITHUB_REPOSITORY,,}"
+          namespace="${repository%%/*}"
+          image="ghcr.io/$namespace/${IMAGE_NAME,,}:$IMAGE_TAG"
+          docker pull "$image"
+          printf 'IMAGE=%s\n' "$image" >> "$GITHUB_ENV"
+
+      - name: Verify detached container
+        run: |
+          trap 'docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true' EXIT
+          docker run --detach --name "$CONTAINER_NAME" --publish 127.0.0.1::8080 "$IMAGE"
+          address="$(docker port "$CONTAINER_NAME" 8080/tcp)"
+          for attempt in {1..15}; do
+            status="$(curl -s --max-time 1 -o /dev/null -w '%{http_code}' "http://$address/" || true)"
+            # The application has no root route. HTTP 404 also confirms startup.
+            case "$status" in
+              2??|404)
+                echo "Verified payment-service over HTTP (status $status)"
+                exit 0
+                ;;
+            esac
+            if [[ "$(docker inspect --format '{{.State.Running}}' "$CONTAINER_NAME")" != true ]]; then
+              break
+            fi
+            sleep 1
+          done
+          docker logs "$CONTAINER_NAME"
+          exit 1
+
+      - name: Log out of GHCR
+        if: always()
+        run: docker logout ghcr.io
